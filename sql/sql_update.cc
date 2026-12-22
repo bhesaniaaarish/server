@@ -43,9 +43,6 @@
                          // mysql_derived_filling
 
 
-#include "sql_insert.h"  // For vers_insert_history_row() that may be
-                         //   needed for System Versioning.
-
 #include "wsrep_mysqld.h" // wsrep_max_ws_rows, wsrep_max_ws_size
 #ifdef WITH_WSREP
 #include "wsrep_binlog.h" // WSREP_MAX_WS_SIZE
@@ -56,7 +53,12 @@
    compare_record(TABLE*).
  */
 bool records_are_comparable(const TABLE *table) {
-  return !table->versioned() &&
+  /*
+    A versioned table can be compared only if vers_write is off.
+    TABLE::vers_check_update() turns it off if the statement updates only
+    columns WITHOUT SYSTEM VERSIONING.
+  */
+  return !table->versioned_write() &&
           (((table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ) == 0) ||
            bitmap_is_subset(table->write_set, table->read_set));
 }
@@ -73,9 +75,28 @@ bool records_are_comparable(const TABLE *table) {
 bool compare_record(const TABLE *table)
 {
   DBUG_ASSERT(records_are_comparable(table));
+  return table->compare_record_fields();
+}
 
-  if (table->file->ha_table_flags() & HA_PARTIAL_COLUMN_READ ||
-      table->s->has_update_default_function)
+
+/**
+  The comparison of compare_record(), without the check that the table
+  records are comparable: see also TABLE::vers_timestamp_record_is_changed().
+
+  The caller must make sure that the columns which are compared have been
+  read into record[1]. With HA_PARTIAL_COLUMN_READ only the fields with an
+  explicit value are compared. The records can be not comparable only
+  because of vers_write, as for a versioned table, because all its columns
+  are read: by mark_columns_needed_for_update() for UPDATE, and by
+  use_all_columns() in Write_record::prepare_handle_duplicate() for
+  INSERT ... ON DUPLICATE KEY UPDATE. A caller with another table must not
+  compare columns that are not read.
+*/
+
+bool TABLE::compare_record_fields() const
+{
+  if (file->ha_table_flags() & HA_PARTIAL_COLUMN_READ ||
+      s->has_update_default_function)
   {
     /*
       Storage engine may not have read all columns of the record.  Fields
@@ -84,20 +105,28 @@ bool compare_record(const TABLE *table)
       Or ON UPDATE DEFAULT NOW() could've changed field values, including
       NULL bits.
     */ 
-    for (Field **ptr= table->field ; *ptr != NULL; ptr++)
+    for (Field **ptr= this->field ; *ptr != NULL; ptr++)
     {
       Field *field= *ptr;
       if (field->has_explicit_value() && !field->vcol_info)
       {
         if (field->real_maybe_null())
         {
-          uchar null_byte_index= (uchar)(field->null_ptr - table->record[0]);
-          
-          if (((table->record[0][null_byte_index]) & field->null_bit) !=
-              ((table->record[1][null_byte_index]) & field->null_bit))
+          uchar null_byte_index= (uchar)(field->null_ptr - record[0]);
+          uchar null_in_new= (record[0][null_byte_index]) & field->null_bit;
+          uchar null_in_old= (record[1][null_byte_index]) & field->null_bit;
+          if (null_in_new != null_in_old)
             return TRUE;
+          /*
+            The data of a NULL field is not significant: it is whatever the
+            engine or the assignment has left in the record buffer, so it can
+            differ for two NULL values. For example, UPDATE t1 SET c= NULL
+            on a row where c is NULL already.
+          */
+          if (null_in_new)
+            continue;
         }
-        if (field->cmp_binary_offset(table->s->rec_buff_length))
+        if (field->cmp_binary_offset(s->rec_buff_length))
           return TRUE;
       }
     }
@@ -109,19 +138,19 @@ bool compare_record(const TABLE *table)
      including those not in the write_set. This is cheaper than the
      field-by-field comparison done above.
   */ 
-  if (table->s->can_cmp_whole_record)
-    return cmp_record(table,record[1]);
+  if (s->can_cmp_whole_record)
+    return cmp_record(this, record[1]);
   /* Compare null bits */
-  if (memcmp(table->null_flags,
-	     table->null_flags+table->s->rec_buff_length,
-	     table->s->null_bytes_for_compare))
+  if (memcmp(null_flags,
+	     null_flags+s->rec_buff_length,
+	     s->null_bytes_for_compare))
     return TRUE;				// Diff in NULL value
   /* Compare updated fields */
-  for (Field **ptr= table->field ; *ptr ; ptr++)
+  for (Field **ptr= this->field ; *ptr ; ptr++)
   {
     Field *field= *ptr;
     if (field->has_explicit_value() && !field->vcol_info &&
-	field->cmp_binary_offset(table->s->rec_buff_length))
+        field->cmp_binary_offset(s->rec_buff_length))
       return TRUE;
   }
   return FALSE;
@@ -1080,7 +1109,7 @@ update_begin:
       found++;
 
       bool record_was_same= false;
-      bool need_update= !can_compare_record || compare_record(table);
+      bool need_update= table->record_is_changed(can_compare_record);
 
       if (need_update)
       {
@@ -1150,6 +1179,9 @@ update_begin:
         }
         else if (likely(!error))
         {
+          /*
+            TRX_ID versioning: see TABLE::vers_timestamp_insert_history_row()
+          */
           if (has_vers_fields && table->versioned(VERS_TRX_ID))
             rows_inserted++;
           updated++;
@@ -1175,12 +1207,15 @@ update_begin:
       else
         updated_or_same++;
 
+      /*
+        A row that is not changed (record_is_changed() or the engine found it
+        to be the same) already has the ROW_START of the statement, so its
+        history row would have no lifetime and is not written.
+      */
       if (likely(!error) && has_vers_fields && table->versioned(VERS_TIMESTAMP))
       {
-        store_record(table, record[2]);
         table->mark_columns_per_binlog_row_image();
-        error= vers_insert_history_row(table);
-        restore_record(table, record[2]);
+        error= table->vers_timestamp_insert_history_row(&rows_inserted);
         if (unlikely(error))
         {
 error:
@@ -1198,7 +1233,6 @@ error:
           error= 1;
           break;
         }
-        rows_inserted++;
       }
 
       if (table->triggers &&
@@ -2702,7 +2736,7 @@ int multi_update::send_data(List<Item> &not_used_values)
       */
       table->auto_increment_field_not_null= FALSE;
       found++;
-      if (!can_compare_record || compare_record(table))
+      if (table->record_is_changed(can_compare_record))
       {
 
         if ((error= cur_table->view_check_option(thd, ignore)) !=
@@ -2741,6 +2775,9 @@ int multi_update::send_data(List<Item> &not_used_values)
           }
           else if (has_vers_fields && table->versioned(VERS_TRX_ID))
           {
+            /*
+              TRX_ID versioning: see TABLE::vers_timestamp_insert_history_row()
+            */
             updated_sys_ver++;
           }
           /* non-transactional or transactional table got modified   */
@@ -2756,14 +2793,9 @@ int multi_update::send_data(List<Item> &not_used_values)
       }
       if (has_vers_fields && table->versioned(VERS_TIMESTAMP))
       {
-        store_record(table, record[2]);
-        if (unlikely(error= vers_insert_history_row(table)))
-        {
-          restore_record(table, record[2]);
+        error= table->vers_timestamp_insert_history_row(&updated_sys_ver);
+        if (unlikely(error))
           goto error;
-        }
-        restore_record(table, record[2]);
-        updated_sys_ver++;
       }
       if (table->triggers &&
           unlikely(table->triggers->process_triggers(thd, TRG_EVENT_UPDATE,
@@ -3039,7 +3071,7 @@ int multi_update::do_updates()
                                             TRG_ACTION_BEFORE, TRUE))
         goto err2;
 
-      if (!can_compare_record || compare_record(table))
+      if (table->record_is_changed(can_compare_record))
       {
         int error;
         if ((error= cur_table->view_check_option(thd, ignore)) !=
@@ -3055,7 +3087,7 @@ int multi_update::do_updates()
         }
         /*
           Virtual fields are computed again because they may depend on the
-          system fields, which are set only after compare_record().
+          system fields, which are set only after record_is_changed().
         */
         if (has_vers_fields && table->versioned() &&
             table->vers_update_fields_vcols())
@@ -3081,16 +3113,21 @@ int multi_update::do_updates()
           {
             if (table->versioned(VERS_TIMESTAMP))
             {
-              store_record(table, record[2]);
-              if ((local_error= vers_insert_history_row(table)))
+              if ((local_error= table->vers_timestamp_insert_history_row(
+                                  &updated_sys_ver)))
               {
-                restore_record(table, record[2]);
                 err_table = table;
                 goto err;
               }
-              restore_record(table, record[2]);
             }
-            updated_sys_ver++;
+            else
+            {
+              /*
+                TRX_ID versioning: see
+                TABLE::vers_timestamp_insert_history_row()
+              */
+              updated_sys_ver++;
+            }
           }
         }
         else

@@ -40,6 +40,7 @@
 #include "discover.h"
 #include "mdl.h"                 // MDL_wait_for_graph_visitor
 #include "sql_view.h"
+#include "sql_insert.h"         // vers_insert_history_row
 #include "rpl_filter.h"
 #include "sql_cte.h"
 #include "ha_sequence.h"
@@ -8520,6 +8521,100 @@ void TABLE::restore_blob_values(String *blob_storage, bool with_stored)
       blob_storage++;
     }
   }
+}
+
+
+/**
+  Find if UPDATE changes the current row of a TIMESTAMP versioned table.
+
+  The row is the same if it already has the ROW_START of the statement
+  (e.g. an earlier statement with a fixed @@timestamp) and the assigned
+  columns have the same values. Some engines (InnoDB) find it too, but
+  others (MyISAM, Aria, MEMORY) do not.
+
+  ROW_START of record[0] is changed for the comparison and restored.
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::vers_timestamp_record_is_changed()
+{
+  DBUG_ASSERT(versioned_write(VERS_TIMESTAMP));
+  Field *row_start= vers_start_field();
+  /* UPDATE ignores an explicit value of a generated column with a warning */
+  DBUG_ASSERT(!row_start->has_explicit_value());
+  if (compare_record_fields())
+    return true;
+  /*
+    The new ROW_START is the time of the statement. It is not always in the
+    record yet: multi_update::do_updates() sets the system fields after the
+    comparison. Put it into the record to compare with the old value, and
+    restore the record.
+  */
+  uchar *new_ptr= row_start->ptr;
+  uchar *old_ptr= new_ptr + s->rec_buff_length;
+  uchar saved[STRING_BUFFER_TIMESTAMP_BINARY_SIZE];
+  DBUG_ASSERT(row_start->pack_length() <= sizeof(saved));
+  memcpy(saved, new_ptr, row_start->pack_length());
+  row_start->set_time();
+  bool changed= memcmp(new_ptr, old_ptr, row_start->pack_length()) != 0;
+  memcpy(new_ptr, saved, row_start->pack_length());
+  return changed;
+}
+
+
+/**
+  Find if the row of UPDATE, multi-table UPDATE or INSERT ... ON DUPLICATE
+  KEY UPDATE is changed, before the engine is asked to update it.
+
+  A row that has not changed is not updated: the records are compared if
+  they are comparable, and the row of a TIMESTAMP versioned table is found
+  to be the same by vers_timestamp_record_is_changed(). Otherwise the row
+  is assumed to be changed. Some engines (InnoDB) find an unchanged row
+  themselves and ha_update_row() returns HA_ERR_RECORD_IS_THE_SAME; others
+  (MyISAM, Aria, MEMORY) update it.
+
+  @param can_compare_record  the result of records_are_comparable(): the
+                             records can be compared
+
+  @retval true   the row changes
+  @retval false  the row is the same
+*/
+
+bool TABLE::record_is_changed(bool can_compare_record)
+{
+  if (can_compare_record)
+    return compare_record_fields();
+  if (versioned_write(VERS_TIMESTAMP))
+    return vers_timestamp_record_is_changed();
+  return true;
+}
+
+
+/*
+  Inserts one historical row of a TIMESTAMP versioned table: saves the new
+  row (record[0]) into record[2], calls vers_insert_history_row() and restores
+  the new row.
+
+  With TRX_ID versioning the engine writes the history row by itself (it does
+  not if the transaction has versioned the row already) and does not report
+  it. The callers do not call this method then, and count the row always.
+
+  @param inserted  if not NULL, it is increased if the history row is written
+
+  @return the error of ha_write_row(), or 0
+*/
+
+int TABLE::vers_timestamp_insert_history_row(ha_rows *inserted)
+{
+  bool written;
+  store_record(this, record[2]);
+  int error= ::vers_insert_history_row(this, &written);
+  restore_record(this, record[2]);
+  if (!error && written && inserted)
+    ++*inserted;
+  return error;
 }
 
 

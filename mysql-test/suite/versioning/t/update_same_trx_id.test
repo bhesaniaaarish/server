@@ -1,0 +1,70 @@
+--source include/have_innodb.inc
+
+--echo #
+--echo # MDEV-43946 UPDATE of a WITHOUT SYSTEM VERSIONING column to the same
+--echo # value counts rows as changed on versioned MyISAM, Aria and MEMORY
+--echo # tables
+--echo #
+--echo # TRX_ID versioning: a row that has the same values is not changed.
+--echo # No history row is created for it.
+--echo #
+
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT,
+  row_start BIGINT UNSIGNED GENERATED ALWAYS AS ROW START,
+  row_end BIGINT UNSIGNED GENERATED ALWAYS AS ROW END,
+  PERIOD FOR SYSTEM_TIME(row_start, row_end)) ENGINE=InnoDB
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 1);
+
+--enable_info
+--echo # UPDATE of a WITHOUT SYSTEM VERSIONING column to the same value:
+--echo # not changed, no history row
+UPDATE t1 SET u= u;
+--disable_info
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+
+--enable_info
+--echo # UPDATE of a WITHOUT SYSTEM VERSIONING column to another value:
+--echo # changed, no history row
+UPDATE t1 SET u= u + 1;
+--disable_info
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+
+--echo # INSERT ... ON DUPLICATE KEY UPDATE of a WITHOUT SYSTEM VERSIONING
+--echo # column to another value: changed, and a history row is written
+INSERT INTO t1 (a, u, v) VALUES (1, 5, 5) ON DUPLICATE KEY UPDATE u= 5;
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+
+--echo # The same row and the same values: not changed, no history row
+INSERT INTO t1 (a, u, v) VALUES (1, 5, 5) ON DUPLICATE KEY UPDATE u= 5;
+SELECT ROW_COUNT();
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+SELECT a, u, v FROM t1 FOR SYSTEM_TIME ALL ORDER BY a, row_start;
+DROP TABLE t1;
+
+--echo #
+--echo # A versioned column is changed twice in one transaction. InnoDB writes
+--echo # a history row for the first change only, as the row is already
+--echo # versioned by the transaction afterwards. The server counts a history
+--echo # row for every change: the second ROW_COUNT() must be 2, not 3.
+--echo # MDEV-44157 INSERT ... ON DUPLICATE KEY UPDATE on a TRX_ID table
+--echo # reports a history row in ROW_COUNT() every time
+--echo #
+CREATE TABLE t1 (a INT PRIMARY KEY, u INT WITHOUT SYSTEM VERSIONING, v INT,
+  row_start BIGINT UNSIGNED GENERATED ALWAYS AS ROW START,
+  row_end BIGINT UNSIGNED GENERATED ALWAYS AS ROW END,
+  PERIOD FOR SYSTEM_TIME(row_start, row_end)) ENGINE=InnoDB
+  WITH SYSTEM VERSIONING;
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 1);
+BEGIN;
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 2) ON DUPLICATE KEY UPDATE v= 2;
+SELECT ROW_COUNT();
+INSERT INTO t1 (a, u, v) VALUES (1, 1, 3) ON DUPLICATE KEY UPDATE v= 3;
+SELECT ROW_COUNT();
+COMMIT;
+SELECT COUNT(*) FROM t1 FOR SYSTEM_TIME ALL;
+SELECT a, u, v FROM t1 FOR SYSTEM_TIME ALL ORDER BY a, v;
+DROP TABLE t1;
+
+--echo # End of 10.11 tests
